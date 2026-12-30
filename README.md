@@ -2,9 +2,104 @@
 [![Build](https://github.com/itzg/docker-mc-backup/actions/workflows/build.yml/badge.svg)](https://github.com/itzg/docker-mc-backup/actions/workflows/build.yml)
 [![Discord](https://img.shields.io/discord/660567679458869252?label=Discord&logo=discord)](https://discord.gg/DXfKpjB)
 
-Provides a side-car container to back up [itzg/minecraft-server](https://github.com/itzg/docker-minecraft-server) server data. Backups are coordinated automatically by using RCON to flush data, pause writes, and resume after backup is completed. 
+A side-car container that takes safe offline backups of an [itzg/minecraft-server](https://github.com/itzg/docker-minecraft-server) server. It follows the server container through its whole lifecycle: it waits for a good moment, stops the server, checks that it really exited cleanly, copies the data, starts it again, and archives the copy while people play.
+
+This is a fork of [itzg/docker-mc-backup](https://github.com/itzg/docker-mc-backup). The original live backups are still here and are still the default. Set `BACKUP_MODE=offline` for the behaviour described below.
 
 **This does NOT support Bedrock edition. Use [a community provided solution](https://github.com/itzg/docker-minecraft-bedrock-server#community-solutions) for that.**
+
+## Why offline backups
+
+A live backup copies a world while the server is still running. It depends on `save-off` and `save-all flush` to hold the files still, and mods can keep writing anyway. When that goes wrong, `tar` reports `file changed as we read it` and you may not find out the backup is bad until you need it. A stopped server has nothing left to write, so offline is the better idea in general.
+
+The flush itself is what makes it necessary for some servers. `save-all flush` makes the server thread wait until everything is saved, and on some worlds the server never comes back from it.
+
+- [MC-106551](https://mojira.dev/MC-106551) reports crashes when using `/save-all flush`, including a watchdog crash. Mojang resolved it as Fixed in 2020, but I don't believe that is the case.
+- It still looks like an issue to me. On a modded Fabric 1.20.4 server, `save-all flush` got the server killed by the watchdog while it waited in `ThreadedAnvilChunkStorage.save`. Plain `save-all` worked. I have not proven that this is the same underlying fault, only that the same command still takes a server down.
+- People are still building mods that take saving off the server thread. [Shinoyuki-BetterAutoSave](https://modrinth.com/mod/shinoyuki-betterautosave) (Forge and NeoForge) does this, and [makes a live `/save-all flush` return without blocking](https://modrinth.com/mod/shinoyuki-betterautosave/version/sKvV0Oa2). [Fast Async World Save](https://www.curseforge.com/minecraft/mc-mods/fast-async-world-save-forge-fabric) also moves saving off the main thread.
+
+Mods like these could have helped me, but I did not find one I could use on Fabric 1.20.4. I think offline backups are the better idea anyway, whether or not you ever hit this bug, and they do not depend on a mod existing for your version. Offline mode never sends `save-all flush`.
+
+## Offline mode
+
+When a backup is due and allowed to run:
+
+1. Send a plain `save-all`.
+2. Check again that the server is healthy and that stopping it is still allowed.
+3. Run `docker stop` with no kill timeout, then inspect the container. It must have exited with code 0, without being OOM killed.
+4. Copy the whole data directory to `OFFLINE_WORK_DIR`.
+5. Start the server again.
+6. Archive, upload and prune using the configured `BACKUP_METHOD`, working only from the copy.
+
+The server is only down for the stop, the copy and the boot. If the copy fails after a clean exit, the server is still started. If archiving or uploading fails, the copy is kept in `OFFLINE_WORK_DIR` as `failed-<timestamp>`, and you need to remove it yourself.
+
+If the backup container itself is restarted partway through, it starts a server that it had stopped cleanly. After an unclean stop it leaves it down. A half-made copy is thrown away, and a finished copy that was still waiting is archived.
+
+Archives are created as the user that owns `/backups`, the same as live backups.
+
+### After an unclean exit
+
+If the exit was not clean, or cannot be verified, nothing is copied and **the server is left stopped**. Booting a possibly damaged world unattended could make it worse. Backups stay on hold, even if the backup container restarts.
+
+Once you have looked at it and started the server yourself, the hold clears when Docker reports the new boot as `healthy`. Backups then carry on as normal.
+
+### When backups run
+
+`CRON_SCHEDULE` or `BACKUP_INTERVAL` decides when a backup is due. The other settings decide whether it may run:
+
+- **Outside the kick window**, the server must have been empty for `OFFLINE_IDLE_TIME`. Otherwise that run is skipped, not queued.
+- **Inside the kick window**, the backup runs even if players are online, and they are disconnected. The window does not trigger a backup, so schedule one inside it. Without a window, players are never kicked.
+- `MIN_BACKUP_SEPARATION` applies to every backup. A run outside the window is also skipped if it would land too close to the next one inside it, so the nightly backup is not blocked by an earlier one.
+
+The server is only ever being stopped for one backup at a time, and copies are archived one at a time. A slow upload does not hold back the next backup. If two copies are already waiting to be archived, that run is skipped.
+
+### Offline settings
+
+- `BACKUP_MODE`=live : Set to `offline` to enable this mode
+- `MC_CONTAINER` : Required. The Minecraft server's service name in the compose file, or its `container_name`. The service name only works if this container is in the same compose project. It is also the default for `RCON_HOST`
+- `OFFLINE_WORK_DIR` : Required. An existing directory with room for two full, uncompressed copies of the server, one being archived and one waiting. It also holds the lifecycle state, so keep it on a persistent volume, separate from `/data` and `/backups`
+- `OFFLINE_IDLE_TIME`=15m
+- `KICK_WINDOW_START`, `KICK_WINDOW_END` : `HH:MM` in `TZ`. May span midnight. Set both or neither
+- `MIN_BACKUP_SEPARATION`=0
+- `OFFLINE_POLL_INTERVAL`=15s : How often to check health and player count
+
+The common settings below also apply, except `INITIAL_DELAY`, `BACKUP_ON_STARTUP`, `PAUSE_IF_NO_PLAYERS`, `PLAYERS_ONLINE_CHECK_INTERVAL`, `CRON_BACKUP_UID`, `ENABLE_SAVE_ALL`, `ENABLE_SYNC`, `SKIP_LOCKING`, `PRE_SAVE_ALL_SCRIPT` and `PRE_SAVE_ON_SCRIPT`. `PRE_BACKUP_SCRIPT` and `POST_BACKUP_SCRIPT` run around the archiving step, which does not keep the server down. `backup now` follows the same rules as a scheduled backup.
+
+### Offline example
+
+```yaml
+services:
+  mc:
+    image: itzg/minecraft-server
+    container_name: mc
+    restart: unless-stopped
+    environment:
+      EULA: "TRUE"
+      STOP_DURATION: "600"
+    volumes:
+      - /path/to/mc-data:/data
+  backups:
+    build: https://github.com/BenjiThatFoxGuy/docker-mc-backup.git
+    restart: unless-stopped
+    environment:
+      BACKUP_MODE: offline
+      MC_CONTAINER: mc
+      OFFLINE_WORK_DIR: /work
+      TZ: Europe/Warsaw
+      CRON_SCHEDULE: "0 4,12,18 * * *"
+      KICK_WINDOW_START: "03:00"
+      KICK_WINDOW_END: "07:00"
+      MIN_BACKUP_SEPARATION: 3h
+    volumes:
+      - /path/to/mc-data:/data:ro
+      - /path/to/mc-backups:/backups
+      - /path/to/mc-backup-work:/work
+      - /var/run/docker.sock:/var/run/docker.sock
+```
+
+The Minecraft container needs a Docker health check, which `itzg/minecraft-server` already has. It cannot use `--rm`.
+
+`itzg/minecraft-server` kills the server if it has not stopped within `STOP_DURATION`, which is 60 seconds by default. That counts as an unclean exit and leaves the server down, so set it well above your longest shutdown save.
 
 ## Environment variables
 

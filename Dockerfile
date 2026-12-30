@@ -47,10 +47,16 @@ RUN mkdir -p /tmp/rclone && \
     chmod +x /opt/rclone
 
 
+FROM alpine AS scheduler
+RUN apk add --no-cache py3-pip && \
+    pip install --no-cache-dir --target /deps croniter==8.0.1
+
 FROM alpine
 
 RUN apk -U --no-cache add \
     bash \
+    docker-cli \
+    python3 \
     coreutils \
     curl \
     openssh-client \
@@ -90,7 +96,9 @@ COPY --from=builder /opt/rclone /opt/rclone
 
 RUN ln -s /opt/rclone /usr/bin
 
+COPY --from=scheduler /deps/ /opt/
 COPY --chmod=755 scripts/opt/ /opt/
+RUN python3 /opt/offline.py --check && docker --version
 COPY --chmod=755 scripts/bin/ /usr/bin/
 
 VOLUME ["/data", "/backups"]
