@@ -24,6 +24,17 @@ file_env() {
 file_env "AWS_ACCESS_KEY_ID"
 file_env "AWS_SECRET_ACCESS_KEY"
 
+case "${BACKUP_MODE:-live}" in
+  offline)
+    controller=/opt/offline.py
+    if [[ ! -f $controller ]]; then
+      controller="$(dirname "$0")/../opt/offline.py"
+    fi
+    exec python3 -u "$controller" "$@" ;;
+  live) ;;
+  *) echo "Invalid BACKUP_MODE: use live or offline" >&2; exit 1 ;;
+esac
+
 args=(/opt/entrypoint-demoter --match /backups)
 
 # if a cron schedule is set, configure and run crond in foreground

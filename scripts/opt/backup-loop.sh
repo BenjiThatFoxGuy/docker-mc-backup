@@ -350,14 +350,14 @@ tar() {
       exit 1
     fi
 
-    ts=$(date +"%Y%m%d-%H%M%S")
+    ts=${OFFLINE_SNAPSHOT_TS:-$(date +"%Y%m%d-%H%M%S")}
     outFile="${DEST_DIR}/$(resolve_backup_name)-${ts}.${backup_extension}"
     log INFO "Backing up content in ${SRC_DIR} to ${outFile}"
     exitCode=0
     command tar "${excludes[@]}" -I "${tar_compress_parameters[*]}" -cf "${outFile}" -C "${SRC_DIR}" "${includes_patterns[@]}" 2>&1 | tee "$1" || exitCode=$?
-    if [[ $exitCode -eq 1 ]]; then
+    if [[ $exitCode -eq 1 && ${BACKUP_MODE:-live} != offline ]]; then
       log WARN "Dat files changed as we read it"
-    elif [[ $exitCode -gt 1 ]]; then
+    elif [[ $exitCode -ne 0 ]]; then
       # A fatal tar error (such as a full disk) leaves a truncated archive;
       # keeping it would count it as a backup when pruning by count.
       log ERROR "Removing incomplete backup ${outFile}"
@@ -409,7 +409,7 @@ rsync() {
       exit 1
     fi
 
-    ts=$(date +"%Y%m%d-%H%M%S")
+    ts=${OFFLINE_SNAPSHOT_TS:-$(date +"%Y%m%d-%H%M%S")}
     outFile="${DEST_DIR}/$(resolve_backup_name)-${ts}"
     if [ -d "${DEST_DIR}/latest" ]; then
       log INFO "Latest found so using it for link"
@@ -650,10 +650,15 @@ rclone() {
       exit 1
     fi
 
-    ts=$(date +"%Y%m%d-%H%M%S")
+    ts=${OFFLINE_SNAPSHOT_TS:-$(date +"%Y%m%d-%H%M%S")}
     outFile="${DEST_DIR}/$(resolve_backup_name)-${ts}.${backup_extension}"
     log INFO "Backing up content in ${SRC_DIR} to ${outFile}"
     command tar "${excludes[@]}" -I "${tar_compress_parameters[*]}" -cf "${outFile}" -C "${SRC_DIR}" "${includes_patterns[@]}" || exitCode=$?
+    if [[ ${BACKUP_MODE:-live} == offline && ${exitCode:-0} != 0 ]]; then
+      log ERROR "Refusing to upload an incomplete offline archive"
+      rm -f -- "$outFile"
+      return "$exitCode"
+    fi
     if [ ${exitCode:-0} -eq 0 ]; then
       true
     elif [ ${exitCode:-0} -eq 1 ]; then
@@ -665,7 +670,9 @@ rclone() {
 
     exitCode=0
     command rclone copy "${outFile}" "${RCLONE_REMOTE}:${RCLONE_DEST_DIR}" 2>&1 | tee "$1" || exitCode=$?
-    rm "${outFile}"
+    if [[ ${BACKUP_MODE:-live} != offline || $exitCode == 0 ]]; then
+      rm "${outFile}"
+    fi
     return $exitCode
   }
   prune() {
@@ -789,6 +796,29 @@ if [[ $EXCLUDES_FILE ]]; then
 fi
 
 "${BACKUP_METHOD}" init
+
+# The offline controller owns scheduling and locking. Never run the live RCON
+# path on a snapshot, even if the source contains a .paused file.
+if [[ ${BACKUP_MODE:-live} == offline ]]; then
+  case ${1:-} in
+    preflight) exit 0 ;;
+    snapshot) ;;
+    *) log ERROR "Use backup now or backup loop for offline mode"; exit 1 ;;
+  esac
+  backup_log=$(mktemp)
+  trap 'rm -f "$backup_log"' EXIT
+  if [[ $PRE_BACKUP_SCRIPT_FILE ]]; then "$PRE_BACKUP_SCRIPT_FILE"; fi
+  backup_status=0
+  "${BACKUP_METHOD}" backup "$backup_log" || backup_status=$?
+  if [[ $POST_BACKUP_SCRIPT_FILE ]]; then
+    "$POST_BACKUP_SCRIPT_FILE" "$backup_status" "$backup_log"
+  fi
+  if ((backup_status != 0)); then exit "$backup_status"; fi
+  if (( PRUNE_BACKUPS_DAYS > 0 )) || [[ -n "$PRUNE_BACKUPS_COUNT" ]]; then
+    "${BACKUP_METHOD}" prune
+  fi
+  exit 0
+fi
 
 if ! is_one_shot; then
   log INFO "waiting initial delay of ${INITIAL_DELAY}..."
