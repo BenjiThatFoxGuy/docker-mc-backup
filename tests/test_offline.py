@@ -32,7 +32,7 @@ class Offline(unittest.TestCase):
         self.env = dict(PATH=f'{self.root}:/usr/bin:/bin', BACKUP_MODE='offline',
                         EVENTS=str(self.events), SRC_DIR=str(self.src), DEST_DIR=str(self.dest),
                         OFFLINE_WORK_DIR=str(self.work), MC_CONTAINER='test-mc', RCON_HOST='test-mc',
-                        OFFLINE_IDLE_TIME='0', PRUNE_BACKUPS_DAYS='0', TZ='UTC',
+                        OFFLINE_IDLE_TIME='0', INITIAL_DELAY='0', PRUNE_BACKUPS_DAYS='0', TZ='UTC',
                         PYTHONPATH=os.getenv('PYTHONPATH', ''), PYTHONDONTWRITEBYTECODE='1')
         self.tool('mc-monitor', 'echo "${PLAYERS:-0}"')
         self.tool('rcon-cli', 'echo "$*" >> "$EVENTS"; echo "Saved the game"')
@@ -207,6 +207,36 @@ esac""")
         self.assertEqual(self.trigger(False), ['save-all', 'stop'])
         self.assertFalse(list(self.work.glob('ready-*')))
         self.assertFalse(list(self.dest.iterdir()))
+
+    def test_pause_skips_until_someone_has_played(self):
+        player = self.src / 'world/playerdata/a.dat'
+        player.parent.mkdir()
+        player.write_text('x')
+        os.utime(player, (time.time() - 100,) * 2)
+        (self.work / 'state.json').write_text(json.dumps({'copied': time.time() - 50}))
+        self.env.update(PAUSE_IF_NO_PLAYERS='true', BACKUP_INTERVAL='1s',
+                        PLAYERS_ONLINE_CHECK_INTERVAL='0.2s',
+                        PRE_SAVE_ALL_SCRIPT='echo warned >> "$EVENTS"')
+        loop = subprocess.Popen(['bash', ROOT / 'scripts/bin/backup', 'loop'], env=self.env,
+                                stdout=(self.root / 'log').open('w'), stderr=subprocess.STDOUT,
+                                start_new_session=True)
+        try:
+            time.sleep(2.5)
+            self.assertEqual(self.events.read_text(), '')
+            self.assertIn('nobody has played', (self.root / 'log').read_text())
+            os.utime(player)  # someone has been on
+            deadline = time.time() + 10
+            while 'start' not in self.events.read_text() and time.time() < deadline:
+                time.sleep(0.2)
+        finally:
+            os.killpg(loop.pid, signal.SIGKILL)
+            loop.wait()
+        self.assertEqual(self.events.read_text().splitlines(),
+                         ['warned', 'save-all', 'stop', 'start'])
+
+    def test_save_all_can_be_turned_off(self):
+        self.env['ENABLE_SAVE_ALL'] = 'false'
+        self.assertEqual(self.trigger(), ['stop', 'start'])
 
     def test_rejoin_before_stop(self):
         self.tool('mc-monitor', 'if [ -s "$EVENTS" ]; then echo 1; else echo 0; fi')

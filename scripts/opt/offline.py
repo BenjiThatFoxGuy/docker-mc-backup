@@ -129,6 +129,31 @@ def save_state(work, state):
         os.close(fd)
 
 
+def enabled(name, default='false'):
+    return ENV.get(name, default).strip().lower() == 'true'
+
+
+def pre_save_script(env):
+    """The same hook live backups run before saving, e.g. to warn players."""
+    try:
+        with tempfile.NamedTemporaryFile('w', suffix='.sh') as inline:
+            if ENV.get('PRE_SAVE_ALL_SCRIPT'):
+                inline.write(ENV['PRE_SAVE_ALL_SCRIPT'])
+                inline.flush()
+                command = ['bash', inline.name]
+            else:
+                command = [ENV['PRE_SAVE_ALL_SCRIPT_FILE']]
+            subprocess.run(command, env=env, check=True, timeout=60)
+    except ERRORS as exc:
+        log('Pre-save script failed:', exc, error=True)
+
+
+def played_since(src, when):
+    """False only when the player files prove nobody has been on since `when`."""
+    files = list(src.glob('*/playerdata/*.dat'))
+    return not files or any(file.stat().st_mtime > when for file in files)
+
+
 def save_all(src):
     env = ENV.copy()
     generated = src / '.rcon-cli.env'  # written by itzg/minecraft-server
@@ -142,7 +167,10 @@ def save_all(src):
     env.setdefault('RCON_HOST', ENV['MC_CONTAINER'])
     env.setdefault('RCON_PORT', '25575')
     env.setdefault('RCON_PASSWORD', 'minecraft')
-    subprocess.run(['rcon-cli', 'save-all'], env=env, check=True, timeout=300)
+    if ENV.get('PRE_SAVE_ALL_SCRIPT') or ENV.get('PRE_SAVE_ALL_SCRIPT_FILE'):
+        pre_save_script(env)
+    if enabled('ENABLE_SAVE_ALL', 'true'):  # stopping the server saves regardless
+        subprocess.run(['rcon-cli', 'save-all'], env=env, check=True, timeout=300)
 
 
 def paths():
@@ -245,6 +273,7 @@ def snapshot(src, work, boot, state, eligible):
                 raise RuntimeError('The server ran while being copied; discarding the copy')
             holder.rename(work / f'ready-{stamp}')
             state['last'] = stamp
+            state['copied'] = time.time()  # player files newer than this are new play
             save_state(work, state)
         finally:
             # A copy failure is recoverable. An uncertain exit is not.
@@ -391,6 +420,12 @@ def tick(src, work, plan, due, manual=False):
             save_state(work, state)
         if not due:
             return
+        # A failed upload leaves no good copy of that play, so it never counts.
+        if (not manual and enabled('PAUSE_IF_NO_PLAYERS') and online == 0 and 'copied' in state
+                and not (work / f"failed-{state.get('last')}").exists()
+                and not played_since(src, state['copied'])):
+            log('Skipping this backup: nobody has played since the last one')
+            return
         reason = plan.refusal(now, state.get('last'), plan.after(now), idle, manual)
         if reason:
             log(f'Skipping this backup: {reason}')
@@ -420,11 +455,16 @@ def uploader(work, poll):
 
 def loop(src, work, plan):
     forget_idle(work)
-    poll = seconds(ENV.get('OFFLINE_POLL_INTERVAL', '15s'))
+    poll = seconds(ENV.get('PLAYERS_ONLINE_CHECK_INTERVAL') or '15s')
     if poll <= 0:
-        raise ValueError('OFFLINE_POLL_INTERVAL must be positive')
+        raise ValueError('PLAYERS_ONLINE_CHECK_INTERVAL must be positive')
     threading.Thread(target=uploader, args=(work, poll), daemon=True).start()
-    upcoming = plan.after(time.time())
+    if plan.cron:
+        upcoming = plan.after(time.time())
+    else:  # same start-up behaviour as live backups
+        upcoming = time.time() + seconds(ENV.get('INITIAL_DELAY') or '2m')
+        if not enabled('BACKUP_ON_STARTUP', 'true'):
+            upcoming = plan.after(upcoming)
 
     def announce():
         log('Next backup due', time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(upcoming)))
