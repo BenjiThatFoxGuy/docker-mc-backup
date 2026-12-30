@@ -811,11 +811,13 @@ if [[ ${BACKUP_MODE:-live} == offline ]]; then
   backup_status=0
   "${BACKUP_METHOD}" backup "$backup_log" || backup_status=$?
   if [[ $POST_BACKUP_SCRIPT_FILE ]]; then
-    "$POST_BACKUP_SCRIPT_FILE" "$backup_status" "$backup_log"
+    "$POST_BACKUP_SCRIPT_FILE" "$backup_status" "$backup_log" ||
+      log WARN "Post-backup script failed"
   fi
   if ((backup_status != 0)); then exit "$backup_status"; fi
   if (( PRUNE_BACKUPS_DAYS > 0 )) || [[ -n "$PRUNE_BACKUPS_COUNT" ]]; then
-    "${BACKUP_METHOD}" prune
+    # the new backup is already stored, so a prune problem must not fail it
+    "${BACKUP_METHOD}" prune || log WARN "Pruning old backups failed"
   fi
   exit 0
 fi
