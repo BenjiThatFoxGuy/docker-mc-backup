@@ -110,15 +110,15 @@ esac''')
         with tarfile.open(next(self.dest.glob('*.tar.gz'))) as archive:
             self.assertEqual(archive.extractfile('./world/level.dat').read(), b'before')
 
-    def test_no_overlapping_or_recent_backup(self):
+    def test_manual_runs_ignore_separation_but_never_overlap(self):
         self.env['MIN_BACKUP_SEPARATION'] = '1h'
         with (self.work / 'offline.lock').open('a') as fd:
             fcntl.flock(fd, fcntl.LOCK_EX)
             self.assertEqual(self.trigger(), [])
-        events = ['save-all', 'stop', 'start']
-        self.assertEqual(self.trigger(), events)
-        self.state(started='boot2')
-        self.assertEqual(self.trigger(), events)
+        run = ['save-all', 'stop', 'start']
+        self.assertEqual(self.trigger(), run)
+        self.boot(2)
+        self.assertEqual(self.trigger(), run * 2)
 
     def test_restarted_sidecar_starts_the_server_it_stopped(self):
         self.tool('cp', 'kill -9 $PPID; sleep 1')  # the sidecar dies mid-copy
@@ -202,9 +202,34 @@ esac""")
         self.assertEqual(self.trigger(False), ['save-all', 'stop', 'start'])
         self.assertFalse(list(self.dest.iterdir()))
 
+    def test_copy_is_discarded_if_the_server_starts_during_it(self):
+        self.tool('cp', '/bin/cp "$@"; /bin/cp "$OFFLINE_WORK_DIR/reboot" "$OFFLINE_WORK_DIR/engine"')
+        self.assertEqual(self.trigger(False), ['save-all', 'stop'])
+        self.assertFalse(list(self.work.glob('ready-*')))
+        self.assertFalse(list(self.dest.iterdir()))
+
     def test_rejoin_before_stop(self):
         self.tool('mc-monitor', 'if [ -s "$EVENTS" ]; then echo 1; else echo 0; fi')
-        self.assertEqual(self.trigger(), ['save-all'])
+        self.env.update(BACKUP_INTERVAL='1s', OFFLINE_POLL_INTERVAL='0.2s')
+        loop = subprocess.Popen(['bash', ROOT / 'scripts/bin/backup', 'loop'], env=self.env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
+        try:
+            deadline = time.time() + 10
+            while not self.events.read_text() and time.time() < deadline:
+                time.sleep(0.2)
+            time.sleep(1.5)
+        finally:
+            os.killpg(loop.pid, signal.SIGKILL)
+            loop.wait()
+        self.assertEqual(self.events.read_text().splitlines(), ['save-all'])
+
+    def test_manual_backup_acts_like_the_kick_window(self):
+        self.env.update(PLAYERS='2', OFFLINE_IDLE_TIME='1h')
+        self.assertEqual(self.trigger(), ['save-all', 'stop', 'start'])
+        for line in ('Waiting for test-mc to stop', 'Copying server data', 'Starting test-mc',
+                     'Archiving snapshot'):
+            self.assertIn(line, self.output)
 
     def test_cron_reserves_night_slot_across_midnight(self):
         from datetime import datetime
