@@ -22,16 +22,17 @@ WORKER = Path(__file__).with_name('backup-loop.sh')
 ERRORS = (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError)
 
 
-def docker(*args, timeout=30):
+def docker(*args, timeout=30, stderr=None):
     return subprocess.check_output(
         ['docker', '--host', 'unix:///var/run/docker.sock', 'container', *args],
-        timeout=timeout, text=True)
+        timeout=timeout, text=True, stderr=stderr)
 
 
 def lookup(name):
     """Accept the service name from the compose file, or a container_name."""
     try:
-        own, = json.loads(docker('inspect', socket.gethostname()))
+        # Fails under host networking, which is fine, so keep Docker quiet about it.
+        own, = json.loads(docker('inspect', socket.gethostname(), stderr=subprocess.DEVNULL))
         project = own['Config']['Labels']['com.docker.compose.project']
     except (subprocess.CalledProcessError, KeyError, TypeError):
         return name  # this sidecar was not started by compose

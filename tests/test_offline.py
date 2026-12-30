@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import subprocess
 import tarfile
 import tempfile
@@ -74,8 +75,24 @@ esac''')
     def trigger(self, ok=True):
         result = subprocess.run(['bash', ROOT / 'scripts/bin/backup', 'now'], env=self.env,
                                 capture_output=True, text=True, timeout=10)
-        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        self.output = result.stdout + result.stderr
+        self.assertEqual(result.returncode == 0, ok, self.output)
         return self.events.read_text().splitlines()
+
+    def test_failing_post_script_keeps_a_good_backup(self):
+        self.env['POST_BACKUP_SCRIPT'] = 'exit 1'
+        self.trigger()
+        self.assertEqual(len(list(self.dest.glob('*.tar.gz'))), 1)
+        self.assertFalse(list(self.work.glob('failed-*')))
+
+    def test_quiet_when_compose_cannot_identify_the_sidecar(self):
+        # host networking gives the sidecar the host's hostname
+        docker = self.root / 'docker'
+        docker.write_text(docker.read_text().replace(
+            'case " $* " in', f'case "$*" in *" inspect {socket.gethostname()}") '
+            'echo "No such container" >&2; exit 1 ;; esac\ncase " $* " in', 1))
+        self.trigger()
+        self.assertNotIn('No such container', self.output)
 
     def test_hold_until_new_healthy_boot(self):
         self.state('exit', status='exited', ExitCode=137)
