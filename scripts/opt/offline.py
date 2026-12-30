@@ -241,6 +241,8 @@ def snapshot(src, work, boot, state, eligible):
             with step('Copying server data', copied):
                 subprocess.run(['cp', '-a', '--reflink=auto', '--', src, holder / 'data'],
                                check=True)
+            if verify_exit(boot) != finished:
+                raise RuntimeError('The server ran while being copied; discarding the copy')
             holder.rename(work / f'ready-{stamp}')
             state['last'] = stamp
             save_state(work, state)

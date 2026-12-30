@@ -202,6 +202,12 @@ esac""")
         self.assertEqual(self.trigger(False), ['save-all', 'stop', 'start'])
         self.assertFalse(list(self.dest.iterdir()))
 
+    def test_copy_is_discarded_if_the_server_starts_during_it(self):
+        self.tool('cp', '/bin/cp "$@"; /bin/cp "$OFFLINE_WORK_DIR/reboot" "$OFFLINE_WORK_DIR/engine"')
+        self.assertEqual(self.trigger(False), ['save-all', 'stop'])
+        self.assertFalse(list(self.work.glob('ready-*')))
+        self.assertFalse(list(self.dest.iterdir()))
+
     def test_rejoin_before_stop(self):
         self.tool('mc-monitor', 'if [ -s "$EVENTS" ]; then echo 1; else echo 0; fi')
         self.env.update(BACKUP_INTERVAL='1s', OFFLINE_POLL_INTERVAL='0.2s')
