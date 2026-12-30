@@ -11,6 +11,8 @@ import tarfile
 import tempfile
 import time
 import unittest
+import urllib.error
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -40,6 +42,7 @@ class Offline(unittest.TestCase):
             (self.root / 'bc').symlink_to(shutil.which('busybox'))
         self.tool('docker', '''
 case " $* " in
+ *' exec '*) echo "$*" > "$OFFLINE_WORK_DIR/exec"; cat > "$OFFLINE_WORK_DIR/installed" ;;
  *' inspect '*) cat "$OFFLINE_WORK_DIR/engine" ;;
  *' ls '*) [ ! -e "$OFFLINE_WORK_DIR/service" ] || cat "$OFFLINE_WORK_DIR/service" ;;
  *' stop '*) echo stop >> "$EVENTS"; /bin/cp "$OFFLINE_WORK_DIR/exit" "$OFFLINE_WORK_DIR/engine" ;;
@@ -237,6 +240,45 @@ esac""")
     def test_save_all_can_be_turned_off(self):
         self.env['ENABLE_SAVE_ALL'] = 'false'
         self.assertEqual(self.trigger(), ['stop', 'start'])
+
+    def test_in_game_command_installs_itself_and_triggers_a_backup(self):
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            port = probe.getsockname()[1]
+        self.env.update(IN_GAME_COMMAND='true', API_PORT=str(port), BACKUP_INTERVAL='1h',
+                        BACKUP_ON_STARTUP='false', PLAYERS='2',
+                        PLAYERS_ONLINE_CHECK_INTERVAL='0.2s')
+        url = f'http://127.0.0.1:{port}/backup'
+
+        def post():
+            try:
+                return urllib.request.urlopen(url, data=b'', timeout=10).status
+            except urllib.error.HTTPError as error:
+                return error.code
+
+        def wait(word):
+            deadline = time.time() + 10
+            while word not in self.events.read_text() and time.time() < deadline:
+                time.sleep(0.1)
+
+        loop = subprocess.Popen(['bash', ROOT / 'scripts/bin/backup', 'loop'], env=self.env,
+                                stdout=(self.root / 'log').open('w'), stderr=subprocess.STDOUT,
+                                start_new_session=True)
+        try:
+            wait('script load')
+            self.assertIn(url, (self.work / 'installed').read_text())
+            self.assertIn('/data/world/scripts', (self.work / 'exec').read_text())
+            with (self.work / 'offline.lock').open('a') as fd:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                self.assertEqual(post(), 409)
+            self.assertEqual(post(), 202)
+            wait('start\n')
+        finally:
+            os.killpg(loop.pid, signal.SIGKILL)
+            loop.wait()
+        self.assertEqual(self.events.read_text().splitlines(),
+                         ['script load restart-and-backup',
+                          'kick @a Server restarting for a backup', 'save-all', 'stop', 'start'])
 
     def test_rejoin_before_stop(self):
         self.tool('mc-monitor', 'if [ -s "$EVENTS" ]; then echo 1; else echo 0; fi')
