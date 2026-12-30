@@ -49,7 +49,7 @@ Once you have looked at it and started the server yourself, the hold clears when
 
 - **Outside the kick window**, the server must have been empty for `OFFLINE_IDLE_TIME`. Otherwise that run is skipped, not queued.
 - **Inside the kick window**, the backup runs even if players are online, and they are disconnected. The window does not trigger a backup, so schedule one inside it. Without a window, players are never kicked.
-- `MIN_BACKUP_SEPARATION` applies to every backup. A run outside the window is also skipped if it would land too close to the next one inside it, so the nightly backup is not blocked by an earlier one.
+- `MIN_BACKUP_SEPARATION` applies to every scheduled backup. A run outside the window is also skipped if it would land too close to the next one inside it, so the nightly backup is not blocked by an earlier one.
 
 The server is only ever being stopped for one backup at a time, and copies are archived one at a time. A slow upload does not hold back the next backup. If two copies are already waiting to be archived, that run is skipped.
 
@@ -63,7 +63,7 @@ The server is only ever being stopped for one backup at a time, and copies are a
 - `MIN_BACKUP_SEPARATION`=0
 - `OFFLINE_POLL_INTERVAL`=15s : How often to check health and player count
 
-The common settings below also apply, except `INITIAL_DELAY`, `BACKUP_ON_STARTUP`, `PAUSE_IF_NO_PLAYERS`, `PLAYERS_ONLINE_CHECK_INTERVAL`, `CRON_BACKUP_UID`, `ENABLE_SAVE_ALL`, `ENABLE_SYNC`, `SKIP_LOCKING`, `PRE_SAVE_ALL_SCRIPT` and `PRE_SAVE_ON_SCRIPT`. `PRE_BACKUP_SCRIPT` and `POST_BACKUP_SCRIPT` run around the archiving step, which does not keep the server down. `backup now` follows the same rules as a scheduled backup.
+The common settings below also apply, except `INITIAL_DELAY`, `BACKUP_ON_STARTUP`, `PAUSE_IF_NO_PLAYERS`, `PLAYERS_ONLINE_CHECK_INTERVAL`, `CRON_BACKUP_UID`, `ENABLE_SAVE_ALL`, `ENABLE_SYNC`, `SKIP_LOCKING`, `PRE_SAVE_ALL_SCRIPT` and `PRE_SAVE_ON_SCRIPT`. `PRE_BACKUP_SCRIPT` and `POST_BACKUP_SCRIPT` run around the archiving step, which does not keep the server down. `backup now` behaves like a run inside the kick window, even if none is configured: it ignores `OFFLINE_IDLE_TIME` and **disconnects anyone online**. It also ignores `MIN_BACKUP_SEPARATION`. The health checks and the one-backup-at-a-time rule still apply.
 
 ### Offline example
 

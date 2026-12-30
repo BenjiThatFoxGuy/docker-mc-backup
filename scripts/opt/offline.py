@@ -20,6 +20,44 @@ from croniter import croniter
 ENV = os.environ
 WORKER = Path(__file__).with_name('backup-loop.sh')
 ERRORS = (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError)
+HEARTBEAT = 15  # seconds between progress lines
+
+
+def log(*words, error=False):
+    level = 'ERROR' if error else 'INFO'
+    print(time.strftime('%Y-%m-%dT%H:%M:%S%z'), level, *words,
+          file=sys.stderr if error else sys.stdout, flush=True)
+
+
+def tree_size(path):
+    total = 0
+    for folder, _, names in os.walk(path):
+        for name in names:
+            try:
+                total += os.lstat(os.path.join(folder, name)).st_size
+            except OSError:  # the live server removes files while we look
+                pass
+    return total
+
+
+@contextmanager
+def step(label, detail=lambda: ''):
+    """Say what is happening, keep saying it, and say how long it took."""
+    began, done = time.time(), threading.Event()
+
+    def heartbeat():
+        while not done.wait(HEARTBEAT):
+            log(f'{label}: still going after {time.time() - began:.0f}s{detail()}')
+
+    log(label)
+    thread = threading.Thread(target=heartbeat, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join()
+    log(f'{label}: done in {time.time() - began:.0f}s')
 
 
 def docker(*args, timeout=30, stderr=None):
@@ -133,15 +171,21 @@ def worker(action, src, stamp):
 
 
 @contextmanager
-def locked(path):
-    """Yield False when someone else holds the lock."""
+def locked(path, wait=0):
+    """Yield False when someone else still holds the lock after `wait` seconds."""
+    deadline = time.time() + wait
     with path.open('a') as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield False
-        else:
-            yield True
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    yield False
+                    return
+                time.sleep(0.2)
+            else:
+                yield True
+                return
 
 
 def start(work, state):
@@ -160,36 +204,43 @@ def recover(work, state):
         verify_exit(state['stopping'])
     except ERRORS:
         return False  # still stopping, or not a clean exit
-    print('Starting the server this sidecar stopped before it was interrupted')
+    log('Starting the server this sidecar stopped before it was interrupted')
     start(work, state)
     return True
 
 
 def snapshot(src, work, boot, state, eligible):
     if len(list(work.glob('ready-*'))) >= 2:
-        print('Two snapshots are still waiting to upload; skipping')
+        log('Two snapshots are still waiting to upload; skipping')
         return
     with locked(work / 'upload.lock') as idle:
         if idle:  # a running upload has already passed these checks
             worker('preflight', src, 0)
+    size = tree_size(src)  # measured while the server is still up
     holder = Path(tempfile.mkdtemp(prefix='copy-', dir=work))
     holder.chmod(0o755)  # the demoted archiver has to get in
     try:
         save_all(src)
         name, current = inspect()
         if current['StartedAt'] != boot or not healthy(current) or not eligible():
-            print('Shutdown no longer eligible; skipping')
+            log('Someone joined before the server could be stopped; skipping')
             return
         stamp = int(time.time())
         state['hold'] = state['stopping'] = boot
         state.pop('idle', None)
         save_state(work, state)
-        print('Stopping', name)
         # Never accept Docker's default short timeout and forced SIGKILL.
-        docker('stop', '--timeout', '-1', name, timeout=None)
+        with step(f'Waiting for {name} to stop'):
+            docker('stop', '--timeout', '-1', name, timeout=None)
         finished = verify_exit(boot)
+        log(f'{name} exited cleanly')
         try:
-            subprocess.run(['cp', '-a', '--reflink=auto', '--', src, holder / 'data'], check=True)
+            def copied():
+                return f', {tree_size(holder) / 2**30:.1f} of about {size / 2**30:.1f} GiB'
+
+            with step('Copying server data', copied):
+                subprocess.run(['cp', '-a', '--reflink=auto', '--', src, holder / 'data'],
+                               check=True)
             holder.rename(work / f'ready-{stamp}')
             state['last'] = stamp
             save_state(work, state)
@@ -197,11 +248,12 @@ def snapshot(src, work, boot, state, eligible):
             # A copy failure is recoverable. An uncertain exit is not.
             if verify_exit(boot) != finished:
                 raise RuntimeError('Container changed while copying; leaving it alone')
-            start(work, state)
+            with step(f'Starting {name}'):
+                start(work, state)
             _, current = inspect()
             if current['StartedAt'] == boot or not current['Running'] or current['Restarting']:
                 raise RuntimeError('Docker did not confirm a new running server')
-        print('Server restarted; snapshot', stamp, 'is waiting to be archived')
+        log(f'Server restarted; snapshot {stamp} is waiting to be archived')
     finally:
         shutil.rmtree(holder, ignore_errors=True)  # already renamed on success
 
@@ -210,20 +262,23 @@ def upload(work):
     """Archive waiting snapshots one at a time, without holding up the next stop."""
     with locked(work / 'upload.lock') as idle:
         if not idle:
-            return
+            return False
         failed = 0
         for ready in sorted(work.glob('ready-*')):
+            stamp = ready.name.removeprefix('ready-')
             try:
-                worker('snapshot', ready / 'data', ready.name.removeprefix('ready-'))
+                with step(f'Archiving snapshot {stamp}'):
+                    worker('snapshot', ready / 'data', stamp)
             except ERRORS:
                 retained = work / ready.name.replace('ready-', 'failed-')
                 ready.rename(retained)
-                print('Backup failed; retained snapshot at', retained, file=sys.stderr)
+                log('Backup failed; retained snapshot at', retained, error=True)
                 failed += 1
             else:
                 shutil.rmtree(ready)
         if failed:
             raise RuntimeError(f'{failed} snapshot(s) could not be archived')
+        return True
 
 
 def players():
@@ -275,24 +330,30 @@ class Schedule:
         clock = datetime.fromtimestamp(now, self.zone).time()
         return start <= clock < end if start < end else clock >= start or clock < end
 
-    def allowed(self, now, last, upcoming, idle):
-        if last is not None and now - last < self.gap:
-            return False
-        if self.can_kick(now):
-            return True
+    def refusal(self, now, last, upcoming, idle, manual=False):
+        """Why this run may not happen, or None if it may."""
+        if not manual and last is not None and now - last < self.gap:
+            return (f'the last backup was {(now - last) / 60:.0f} minutes ago, '
+                    f'the minimum separation is {self.gap / 60:.0f}')
+        if manual or self.can_kick(now):
+            return None
         # Leave room for the next run that is allowed to disconnect players.
         while upcoming - now < self.gap:
             if self.can_kick(upcoming):
-                return False
+                return 'too close to the next backup in the kick window'
             upcoming = self.after(upcoming)
-        return idle
+        return None if idle else 'the server has not been empty for long enough'
+
+    def allowed(self, now, last, upcoming, idle):
+        return self.refusal(now, last, upcoming, idle) is None
 
 
-def tick(src, work, plan, due):
-    with locked(work / 'offline.lock') as free:
+def tick(src, work, plan, due, manual=False):
+    # A manual run waits out a routine health poll, but never queues behind a backup.
+    with locked(work / 'offline.lock', wait=5 if manual else 0) as free:
         if not free:
             if due:
-                print('Offline controller is busy; skipping')
+                log('A backup is already running; skipping')
             return
         path = work / 'state.json'
         state = json.loads(path.read_text()) if path.exists() else {}
@@ -309,15 +370,15 @@ def tick(src, work, plan, due):
             if state != before:
                 save_state(work, state)
             if due:
-                print('Waiting for a healthy Minecraft boot; skipping')
+                log('Waiting for a healthy Minecraft boot; skipping')
             return
         state.pop('stopping', None)  # whatever we stopped has been booted again
         if state.pop('hold', None):
-            print('New healthy Minecraft boot; resuming backups')
+            log('New healthy Minecraft boot; resuming backups')
         try:
             online = players()
         except ERRORS as exc:
-            print('Player count unknown:', exc, file=sys.stderr)
+            log('Player count unknown:', exc, error=True)
             online = None
         if online == 0:
             state.setdefault('idle', now)
@@ -328,11 +389,12 @@ def tick(src, work, plan, due):
             save_state(work, state)
         if not due:
             return
-        if not plan.allowed(now, state.get('last'), plan.after(now), idle):
-            print('Backup not eligible (players, idle time or separation); skipping')
+        reason = plan.refusal(now, state.get('last'), plan.after(now), idle, manual)
+        if reason:
+            log(f'Skipping this backup: {reason}')
             return
         snapshot(src, work, boot, state,
-                 lambda: plan.can_kick(time.time()) or players() == 0)
+                 lambda: manual or plan.can_kick(time.time()) or players() == 0)
 
 
 def forget_idle(work):
@@ -350,7 +412,7 @@ def uploader(work, poll):
         try:
             upload(work)
         except ERRORS as exc:
-            print('Offline backup failed:', exc, file=sys.stderr)
+            log('Offline backup failed:', exc, error=True)
         time.sleep(poll)
 
 
@@ -361,6 +423,11 @@ def loop(src, work, plan):
         raise ValueError('OFFLINE_POLL_INTERVAL must be positive')
     threading.Thread(target=uploader, args=(work, poll), daemon=True).start()
     upcoming = plan.after(time.time())
+
+    def announce():
+        log('Next backup due', time.strftime('%Y-%m-%d %H:%M %Z', time.localtime(upcoming)))
+
+    announce()
     while True:
         now = time.time()
         due = now >= upcoming
@@ -369,7 +436,9 @@ def loop(src, work, plan):
         try:
             tick(src, work, plan, due)
         except ERRORS as exc:
-            print('Offline backup failed:', exc, file=sys.stderr)
+            log('Offline backup failed:', exc, error=True)
+        if due:
+            announce()
         time.sleep(max(0, min(poll, upcoming - time.time())))
 
 
@@ -382,10 +451,11 @@ if __name__ == '__main__':
         plan = Schedule()
         if sys.argv[1] == 'now':
             src, work = paths()
-            tick(src, work, plan, True)
-            upload(work)
+            tick(src, work, plan, True, manual=True)
+            if not upload(work):
+                log('The sidecar is archiving already; follow it with docker logs -f')
         else:
             loop(*paths(), plan)
     except ERRORS as exc:
-        print('Offline backup failed:', exc, file=sys.stderr)
+        log('Offline backup failed:', exc, error=True)
         sys.exit(1)
