@@ -73,6 +73,18 @@ These upstream settings keep their meaning in offline mode:
 
 `ENABLE_SYNC`, `SKIP_LOCKING`, `PRE_SAVE_ON_SCRIPT` and `CRON_BACKUP_UID` do not apply: the copy is made from a stopped server, only one backup may run, saving is never turned off, and archives already take the owner of `/backups`. `backup now` behaves like a run inside the kick window, even if none is configured: it ignores `OFFLINE_IDLE_TIME` and **disconnects anyone online**. It also ignores `MIN_BACKUP_SEPARATION`. The health checks and the one-backup-at-a-time rule still apply.
 
+### In-game command
+
+Set `IN_GAME_COMMAND=true` and operators get `/restart-and-backup`. The sidecar kicks everyone over RCON, giving the backup as the reason, then runs `backup now`. Nobody is kicked if it cannot take the backup.
+
+The server needs [Fabric Carpet](https://modrinth.com/mod/carpet) and [Scarpet Additions](https://modrinth.com/mod/scarpet-additions). The sidecar writes the script into the world's `scripts` folder through the Docker socket and loads it after every server boot.
+
+- `API_PORT`=8931 : Port of the API the command calls
+- `API_BIND`=127.0.0.1 : Address it listens on. There is **no authentication**, so only widen this on a network where everything is trusted
+- `API_URL`=http://127.0.0.1:8931 : How the server reaches the sidecar. With host networking the defaults work. On a shared Docker network, set `API_BIND=0.0.0.0` and `API_URL=http://mc-backup:8931`
+
+Turning the setting off again leaves the script in the world. Remove it with `/script unload restart-and-backup` and delete the file.
+
 ### Offline example
 
 ```yaml

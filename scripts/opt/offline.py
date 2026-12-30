@@ -154,7 +154,8 @@ def played_since(src, when):
     return not files or any(file.stat().st_mtime > when for file in files)
 
 
-def save_all(src):
+def rcon(src, *command):
+    """Run a server command and return what the server said."""
     env = ENV.copy()
     generated = src / '.rcon-cli.env'  # written by itzg/minecraft-server
     if not (env.get('RCON_PASSWORD') or env.get('RCON_PASSWORD_FILE')) and generated.exists():
@@ -167,10 +168,16 @@ def save_all(src):
     env.setdefault('RCON_HOST', ENV['MC_CONTAINER'])
     env.setdefault('RCON_PORT', '25575')
     env.setdefault('RCON_PASSWORD', 'minecraft')
+    return subprocess.check_output(['rcon-cli', *command], env=env, text=True,
+                                   timeout=300).strip()
+
+
+def save_all(src):
+    env = ENV.copy()
     if ENV.get('PRE_SAVE_ALL_SCRIPT') or ENV.get('PRE_SAVE_ALL_SCRIPT_FILE'):
         pre_save_script(env)
     if enabled('ENABLE_SAVE_ALL', 'true'):  # stopping the server saves regardless
-        subprocess.run(['rcon-cli', 'save-all'], env=env, check=True, timeout=300)
+        log(rcon(src, 'save-all'))
 
 
 def paths():
@@ -459,6 +466,12 @@ def loop(src, work, plan):
     if poll <= 0:
         raise ValueError('PLAYERS_ONLINE_CHECK_INTERVAL must be positive')
     threading.Thread(target=uploader, args=(work, poll), daemon=True).start()
+    if enabled('IN_GAME_COMMAND'):
+        import ingame  # imports this module, so not at the top
+        try:
+            ingame.start(src, work, poll)
+        except ERRORS as exc:  # scheduled backups matter more than the command
+            log('In-game command unavailable:', exc, error=True)
     if plan.cron:
         upcoming = plan.after(time.time())
     else:  # same start-up behaviour as live backups
