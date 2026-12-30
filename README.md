@@ -61,9 +61,17 @@ The server is only ever being stopped for one backup at a time, and copies are a
 - `OFFLINE_IDLE_TIME`=15m
 - `KICK_WINDOW_START`, `KICK_WINDOW_END` : `HH:MM` in `TZ`. May span midnight. Set both or neither
 - `MIN_BACKUP_SEPARATION`=0
-- `OFFLINE_POLL_INTERVAL`=15s : How often to check health and player count
+- `PLAYERS_ONLINE_CHECK_INTERVAL`=15s : How often to check health and player count
 
-The common settings below also apply, except `INITIAL_DELAY`, `BACKUP_ON_STARTUP`, `PAUSE_IF_NO_PLAYERS`, `PLAYERS_ONLINE_CHECK_INTERVAL`, `CRON_BACKUP_UID`, `ENABLE_SAVE_ALL`, `ENABLE_SYNC`, `SKIP_LOCKING`, `PRE_SAVE_ALL_SCRIPT` and `PRE_SAVE_ON_SCRIPT`. `PRE_BACKUP_SCRIPT` and `POST_BACKUP_SCRIPT` run around the archiving step, which does not keep the server down. `backup now` behaves like a run inside the kick window, even if none is configured: it ignores `OFFLINE_IDLE_TIME` and **disconnects anyone online**. It also ignores `MIN_BACKUP_SEPARATION`. The health checks and the one-backup-at-a-time rule still apply.
+These upstream settings keep their meaning in offline mode:
+
+- `PAUSE_IF_NO_PLAYERS`=false : Skip a scheduled backup if nobody has played since the last one. This works with `CRON_SCHEDULE` too. It is read from the player files, so a short visit is not missed. `backup now` ignores it
+- `INITIAL_DELAY`=2m, `BACKUP_ON_STARTUP`=true : Only with `BACKUP_INTERVAL`, as for live backups
+- `PRE_SAVE_ALL_SCRIPT` : Runs just before the server is saved and stopped, so it can warn players. A failure is logged and the backup carries on
+- `ENABLE_SAVE_ALL`=true : Set to `false` to leave saving to the server shutdown
+- `PRE_BACKUP_SCRIPT`, `POST_BACKUP_SCRIPT` : Run around the archiving step, which does not keep the server down
+
+`ENABLE_SYNC`, `SKIP_LOCKING`, `PRE_SAVE_ON_SCRIPT` and `CRON_BACKUP_UID` do not apply: the copy is made from a stopped server, only one backup may run, saving is never turned off, and archives already take the owner of `/backups`. `backup now` behaves like a run inside the kick window, even if none is configured: it ignores `OFFLINE_IDLE_TIME` and **disconnects anyone online**. It also ignores `MIN_BACKUP_SEPARATION`. The health checks and the one-backup-at-a-time rule still apply.
 
 ### Offline example
 
