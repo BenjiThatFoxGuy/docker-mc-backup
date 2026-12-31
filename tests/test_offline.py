@@ -249,6 +249,11 @@ esac""")
                         BACKUP_ON_STARTUP='false', PLAYERS='2',
                         PLAYERS_ONLINE_CHECK_INTERVAL='0.2s')
         url = f'http://127.0.0.1:{port}/backup'
+        # The first load is refused, as by a server that is not ready for it.
+        self.tool('rcon-cli', '''echo "$*" >> "$EVENTS"
+if [ "$1" != script ]; then echo "Saved the game"
+elif [ -e "$OFFLINE_WORK_DIR/refused" ]; then echo "restart-and-backup app loaded with /restart-and-backup command"
+else touch "$OFFLINE_WORK_DIR/refused"; echo "Unknown error"; fi''')
 
         def post():
             try:
@@ -265,7 +270,7 @@ esac""")
                                 stdout=(self.root / 'log').open('w'), stderr=subprocess.STDOUT,
                                 start_new_session=True)
         try:
-            wait('script load')
+            wait('script load restart-and-backup\nscript load')
             self.assertIn(url, (self.work / 'installed').read_text())
             self.assertIn('/data/world/scripts', (self.work / 'exec').read_text())
             with (self.work / 'offline.lock').open('a') as fd:
@@ -277,7 +282,7 @@ esac""")
             os.killpg(loop.pid, signal.SIGKILL)
             loop.wait()
         self.assertEqual(self.events.read_text().splitlines(),
-                         ['script load restart-and-backup',
+                         ['script load restart-and-backup', 'script load restart-and-backup',
                           'kick @a Server restarting for a backup', 'save-all', 'stop', 'start'])
 
     def test_rejoin_before_stop(self):

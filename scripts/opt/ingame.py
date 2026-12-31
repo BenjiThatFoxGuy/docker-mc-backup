@@ -33,16 +33,24 @@ def install(src, port):
 
 
 def keep_installed(src, port, poll):
-    """Install again after every boot, which also covers a new sidecar image."""
-    done = None
+    """Install after every boot, which also covers a new sidecar image."""
+    done = seen = failure = None
     while True:
         try:
             _, state = offline.inspect()
-            if offline.healthy(state) and state['StartedAt'] != done:
-                offline.log('In-game command:', install(src, port))
-                done = state['StartedAt']
+            boot = state['StartedAt'] if offline.healthy(state) else None
+            # A boot has to stay healthy for one whole check before it is touched.
+            settled, seen = boot == seen, boot
+            if boot and settled and boot != done:
+                answer = install(src, port)
+                if f'loaded with /{APP} command' not in answer:
+                    raise RuntimeError(f'the server did not load it: {answer}')
+                offline.log('In-game command:', answer)
+                done, failure = boot, None
         except offline.ERRORS as exc:
-            offline.log('Could not install the in-game command:', exc, error=True)
+            if str(exc) != failure:  # say it once, not on every retry
+                failure = str(exc)
+                offline.log('In-game command not installed yet, retrying:', exc, error=True)
         time.sleep(poll)
 
 
