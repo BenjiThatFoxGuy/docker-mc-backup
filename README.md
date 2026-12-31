@@ -73,9 +73,19 @@ These upstream settings keep their meaning in offline mode:
 
 `ENABLE_SYNC`, `SKIP_LOCKING`, `PRE_SAVE_ON_SCRIPT` and `CRON_BACKUP_UID` do not apply: the copy is made from a stopped server, only one backup may run, saving is never turned off, and archives already take the owner of `/backups`. `backup now` behaves like a run inside the kick window, even if none is configured: it ignores `OFFLINE_IDLE_TIME` and **disconnects anyone online**. It also ignores `MIN_BACKUP_SEPARATION`. The health checks and the one-backup-at-a-time rule still apply.
 
+### Kick messages
+
+Before stopping the server the sidecar kicks everyone over RCON, so they know why they left:
+
+- `Server restarting for an offline backup` : a scheduled run in the kick window
+- `Server restarting for a manual backup` : `backup now`
+- `Server restarting for a manual in-game backup` : `/restart-and-backup`
+
+A scheduled run outside the kick window only happens on an empty server, so it kicks nobody.
+
 ### In-game command
 
-Set `IN_GAME_COMMAND=true` and operators get `/restart-and-backup`. The sidecar kicks everyone over RCON, giving the backup as the reason, then runs `backup now`. Nobody is kicked if it cannot take the backup.
+Set `IN_GAME_COMMAND=true` and operators get `/restart-and-backup`. It runs `backup now`, and nobody is kicked if the sidecar cannot take the backup.
 
 The server needs [Fabric Carpet](https://modrinth.com/mod/carpet) and [Scarpet Additions](https://modrinth.com/mod/scarpet-additions). The sidecar writes the script into the world's `scripts` folder through the Docker socket and loads it after every server boot.
 

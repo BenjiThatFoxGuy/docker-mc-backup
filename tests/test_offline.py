@@ -17,6 +17,9 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[1]
 
 
+KICK = 'kick @a Server restarting for '
+
+
 class Offline(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -80,7 +83,7 @@ esac''')
                                 capture_output=True, text=True, timeout=10)
         self.output = result.stdout + result.stderr
         self.assertEqual(result.returncode == 0, ok, self.output)
-        return self.events.read_text().splitlines()
+        return [x for x in self.events.read_text().splitlines() if not x.startswith('kick ')]
 
     def test_failing_post_script_keeps_a_good_backup(self):
         self.env['POST_BACKUP_SCRIPT'] = 'exit 1'
@@ -283,7 +286,31 @@ else touch "$OFFLINE_WORK_DIR/refused"; echo "Unknown error"; fi''')
             loop.wait()
         self.assertEqual(self.events.read_text().splitlines(),
                          ['script load restart-and-backup', 'script load restart-and-backup',
-                          'kick @a Server restarting for a backup', 'save-all', 'stop', 'start'])
+                          KICK + 'a manual in-game backup', 'save-all',
+                          KICK + 'a manual in-game backup', 'stop', 'start'])
+
+    def test_every_run_that_may_disconnect_players_says_why(self):
+        self.trigger()
+        self.assertEqual(self.events.read_text().splitlines(),
+                         [KICK + 'a manual backup', 'save-all',
+                          KICK + 'a manual backup', 'stop', 'start'])
+        self.boot(2)
+        self.events.write_text('')
+        self.env.update(KICK_WINDOW_START='00:00', KICK_WINDOW_END='23:59', PLAYERS='2',
+                        BACKUP_INTERVAL='1h', PLAYERS_ONLINE_CHECK_INTERVAL='0.2s')
+        loop = subprocess.Popen(['bash', ROOT / 'scripts/bin/backup', 'loop'], env=self.env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
+        try:
+            deadline = time.time() + 10
+            while 'start\n' not in self.events.read_text() and time.time() < deadline:
+                time.sleep(0.1)
+        finally:
+            os.killpg(loop.pid, signal.SIGKILL)
+            loop.wait()
+        self.assertEqual(self.events.read_text().splitlines(),
+                         [KICK + 'an offline backup', 'save-all',
+                          KICK + 'an offline backup', 'stop', 'start'])
 
     def test_rejoin_before_stop(self):
         self.tool('mc-monitor', 'if [ -s "$EVENTS" ]; then echo 1; else echo 0; fi')

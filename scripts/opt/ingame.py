@@ -66,13 +66,6 @@ class Backups:
         path = self.work / 'state.json'
         return json.loads(path.read_text()).get('last') if path.exists() else None
 
-    def kick(self):
-        """Tell players why they are leaving. The stop disconnects them if this fails."""
-        try:
-            offline.rcon(self.src, 'kick', '@a', 'Server restarting for a backup')
-        except offline.ERRORS as exc:
-            offline.log('Could not kick the players:', exc, error=True)
-
     def start(self):
         with self.guard:
             if self.child and self.child.poll() is None and self.last() == self.before:
@@ -82,9 +75,9 @@ class Backups:
                     return False
             self.before = self.last()
             offline.log('Backup requested from the game')
-            self.kick()
             self.child = subprocess.Popen(
-                [sys.executable, '-u', offline.__file__, 'now'])
+                [sys.executable, '-u', offline.__file__, 'now'],
+                env=dict(offline.ENV, REQUESTED_IN_GAME='true'))
             threading.Thread(target=self.report, args=(self.child, self.before),
                              daemon=True).start()
             return True

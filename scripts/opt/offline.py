@@ -180,6 +180,14 @@ def save_all(src):
         log(rcon(src, 'save-all'))
 
 
+def kick(src, reason):
+    """Tell players why they are leaving. The stop disconnects them if this fails."""
+    try:
+        rcon(src, 'kick', '@a', f'Server restarting for {reason}')
+    except ERRORS as exc:
+        log('Could not kick the players:', exc, error=True)
+
+
 def paths():
     src = Path(ENV.get('SRC_DIR', '/data')).resolve(strict=True)
     dest = Path(ENV.get('DEST_DIR', '/backups')).resolve()
@@ -244,13 +252,15 @@ def recover(work, state):
     return True
 
 
-def snapshot(src, work, boot, state, eligible):
+def snapshot(src, work, boot, state, eligible, reason):
     if len(list(work.glob('ready-*'))) >= 2:
         log('Two snapshots are still waiting to upload; skipping')
         return
     with locked(work / 'upload.lock') as idle:
         if idle:  # a running upload has already passed these checks
             worker('preflight', src, 0)
+    if reason:
+        kick(src, reason)
     size = tree_size(src)  # measured while the server is still up
     holder = Path(tempfile.mkdtemp(prefix='copy-', dir=work))
     holder.chmod(0o755)  # the demoted archiver has to get in
@@ -260,6 +270,8 @@ def snapshot(src, work, boot, state, eligible):
         if current['StartedAt'] != boot or not healthy(current) or not eligible():
             log('Someone joined before the server could be stopped; skipping')
             return
+        if reason:
+            kick(src, reason)  # again, for anyone who came back during the save
         stamp = int(time.time())
         state['hold'] = state['stopping'] = boot
         state.pop('idle', None)
@@ -433,12 +445,18 @@ def tick(src, work, plan, due, manual=False):
                 and not played_since(src, state['copied'])):
             log('Skipping this backup: nobody has played since the last one')
             return
-        reason = plan.refusal(now, state.get('last'), plan.after(now), idle, manual)
-        if reason:
-            log(f'Skipping this backup: {reason}')
+        refused = plan.refusal(now, state.get('last'), plan.after(now), idle, manual)
+        if refused:
+            log(f'Skipping this backup: {refused}')
             return
+        # Only a run that may disconnect people kicks them; any other needs an empty server.
+        reason = None
+        if manual:
+            reason = 'a manual in-game backup' if ENV.get('REQUESTED_IN_GAME') else 'a manual backup'
+        elif plan.can_kick(now):
+            reason = 'an offline backup'
         snapshot(src, work, boot, state,
-                 lambda: manual or plan.can_kick(time.time()) or players() == 0)
+                 lambda: manual or plan.can_kick(time.time()) or players() == 0, reason)
 
 
 def forget_idle(work):
